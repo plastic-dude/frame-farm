@@ -1,0 +1,126 @@
+name: render
+
+on:
+  workflow_dispatch:
+    inputs:
+      frames:
+        description: Frame spec, comma-separated inclusive ranges (e.g. 0-150,1471-1614)
+        required: true
+      chunks:
+        description: Parallel render jobs (max 20)
+        default: '20'
+        required: true
+      engine_tag:
+        description: Release tag holding engine.tar.gz.part* + engine.sha256
+        required: true
+      out_tag:
+        description: Release that receives chunk-<idx>.mp4 + stats-<idx>.json (created if missing)
+        required: true
+      gl:
+        description: GL backend
+        type: choice
+        options: [swiftshader, llvmpipe-egl]
+        default: swiftshader
+      page:
+        description: Page inside the engine
+        default: 'index.html'
+      qs:
+        description: Page query string
+        default: '?w=1080'
+
+permissions:
+  contents: write
+
+env:
+  PLAYWRIGHT_BROWSERS_PATH: /home/runner/.cache/ms-playwright
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+    steps:
+      - id: p
+        run: |
+          python3 - '${{ inputs.frames }}' '${{ inputs.chunks }}' >> "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+          fr = []
+          for part in sys.argv[1].split(','):
+              a, b = (part.split('-') + [part])[:2]; fr += list(range(int(a), int(b) + 1))
+          n = max(1, min(int(sys.argv[2]), len(fr), 256)); base, extra = divmod(len(fr), n); out = []; s = 0
+          for i in range(n):
+              k = base + (1 if i < extra else 0); sub = fr[s:s + k]; s += k; rs = []
+              for f in sub:
+                  if rs and f == rs[-1][1] + 1: rs[-1][1] = f
+                  else: rs.append([f, f])
+              out.append({"idx": f"{i:03d}", "spec": ",".join(f"{x}-{y}" for x, y in rs), "n": len(sub)})
+          print("matrix=" + json.dumps({"include": out}))
+          PY
+      - name: Ensure output release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release view '${{ inputs.out_tag }}' --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create '${{ inputs.out_tag }}' --repo "$GITHUB_REPOSITORY" --title '${{ inputs.out_tag }}' --notes 'output' --prerelease
+
+  render:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: render ${{ matrix.idx }} (${{ matrix.n }} frames)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Cache Chromium headless shell
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
+          key: pw-shell-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+      - name: Install Chromium headless shell
+        run: |
+          npx playwright install --only-shell chromium
+          hs=$(find "$PLAYWRIGHT_BROWSERS_PATH" -type f -name chrome-headless-shell -o -type f -name headless_shell | head -1); echo "shell: $hs"
+          if ldd "$hs" | grep -q "not found"; then sudo npx playwright install-deps chromium-headless-shell; fi
+      - name: Install Mesa llvmpipe
+        if: ${{ inputs.gl != 'swiftshader' }}
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libegl1 libegl-mesa0 libgl1-mesa-dri libgles2
+      - uses: FedericoCarboni/setup-ffmpeg@v3
+        with:
+          ffmpeg-version: release
+      - name: Fetch engine (release asset, sha256 verified)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/eng && cd /tmp/eng
+          gh release download '${{ inputs.engine_tag }}' --repo "$GITHUB_REPOSITORY" --pattern 'engine.tar.gz*' --pattern 'engine.sha256' --clobber
+          cat $(ls engine.tar.gz.part* | sort) > engine.tar.gz
+          echo "$(cat engine.sha256)  engine.tar.gz" | sha256sum -c -
+          cd "$GITHUB_WORKSPACE" && rm -rf web && tar xzf /tmp/eng/engine.tar.gz && test -f 'web/${{ inputs.page }}'
+      - name: Render ${{ matrix.spec }}
+        env:
+          FONTCONFIG_FILE: ${{ github.workspace }}/fontconfig/fonts.conf
+          STATS: ${{ github.workspace }}/out/stats-${{ matrix.idx }}.json
+          GL: ${{ inputs.gl }}
+          PAGE: ${{ inputs.page }}
+          EGL_PLATFORM: surfaceless
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          mkdir -p out
+          node render.mjs out/chunk-${{ matrix.idx }} '${{ matrix.spec }}' '${{ inputs.qs }}'
+          python3 -c "import json;p='$STATS';s=json.load(open(p));s.update(idx='${{ matrix.idx }}',spec='${{ matrix.spec }}');json.dump(s,open(p,'w'))"
+          cat "$STATS" >> "$GITHUB_STEP_SUMMARY"; ls -la out
+      - name: Upload chunk to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in 1 2 3 4 5; do
+            gh release upload '${{ inputs.out_tag }}' out/chunk-${{ matrix.idx }}.mp4 out/stats-${{ matrix.idx }}.json --clobber --repo "$GITHUB_REPOSITORY" && exit 0
+            sleep $((i * 10))
+          done
+          exit 1
